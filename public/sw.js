@@ -1,5 +1,5 @@
-const CACHE_NAME = 'filetransfer-cache-v3';
-const ASSETS = ['/', '/index.html', '/manifest.json', '/app.js'];
+const CACHE_NAME = 'filetransfer-cache-v10';
+const ASSETS = ['/', '/index.html', '/manifest.json', '/app.js', '/hash-worker.js', '/socket.io/socket.io.js'];
 
 self.addEventListener('install', event => {
   event.waitUntil(

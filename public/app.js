@@ -13,7 +13,7 @@ const FILE_CHUNK_CONCURRENCY = IS_MOBILE_CLIENT ? 2 : Math.min(4, Math.max(2, na
 const FOLDER_CHUNK_CONCURRENCY = IS_MOBILE_CLIENT ? 3 : Math.min(8, Math.max(FILE_CHUNK_CONCURRENCY, navigator.hardwareConcurrency || 4));
 const MULTI_FILE_CONCURRENCY = IS_MOBILE_CLIENT ? 1 : 2;
 const PREPARE_CONCURRENCY = IS_MOBILE_CLIENT ? 2 : 4;
-const FOLDER_MERGE_CONCURRENCY = IS_MOBILE_CLIENT ? 1 : 2;
+const FOLDER_MERGE_CONCURRENCY = IS_MOBILE_CLIENT ? 4 : 8;
 const STATUS_BATCH_SIZE = IS_MOBILE_CLIENT ? 40 : 120;
 const HASH_WORKER_POOL_SIZE = typeof Worker === 'undefined'
   ? 0
@@ -68,12 +68,83 @@ function safeStorageRemove(key) {
   return true;
 }
 
+const LAST_STORAGE_PATH_KEY = 'ft_last_storage_path';
+const RECENT_STORAGE_PATHS_KEY = 'ft_recent_storage_paths';
+const MAX_RECENT_STORAGE_PATHS = 5;
+
+function normalizeStoragePathForCompare(rawPath) {
+  if (typeof rawPath !== 'string') return '';
+  let cleaned = rawPath.trim();
+  if (!cleaned) return '';
+  if (/^[a-zA-Z]:[\\/]*$/.test(cleaned)) {
+    return `${cleaned[0].toLowerCase()}:\\`;
+  }
+  if (/^\/+$/.test(cleaned)) {
+    return '/';
+  }
+  const isUnc = /^\\\\[^\\]/.test(cleaned);
+  cleaned = cleaned.replace(/[\\/]+$/, '');
+  if (/^[a-zA-Z]:/.test(cleaned) || cleaned.includes('\\')) {
+    const body = isUnc ? cleaned.slice(2) : cleaned;
+    const collapsed = body.replace(/[\\/]+/g, '\\').toLowerCase();
+    return isUnc ? `\\\\${collapsed}` : collapsed;
+  }
+  return cleaned.replace(/\/+/g, '/');
+}
+
+function deduplicateStoragePaths(candidates, maxCount = MAX_RECENT_STORAGE_PATHS) {
+  const result = [];
+  const seen = new Set();
+  if (!Array.isArray(candidates)) return result;
+
+  for (const item of candidates) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    const key = normalizeStoragePathForCompare(trimmed);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    result.push(trimmed);
+    if (result.length >= maxCount) break;
+  }
+  return result;
+}
+
+function loadLocalRecentStoragePaths() {
+  const rawList = safeStorageGet(RECENT_STORAGE_PATHS_KEY);
+  let parsedList = [];
+  if (rawList) {
+    try {
+      const parsed = JSON.parse(rawList);
+      if (Array.isArray(parsed)) {
+        parsedList = parsed;
+      }
+    } catch {
+      parsedList = [];
+    }
+  }
+  const lastPath = safeStorageGet(LAST_STORAGE_PATH_KEY);
+  const combined = typeof lastPath === 'string' && lastPath.trim()
+    ? [lastPath.trim(), ...parsedList]
+    : parsedList;
+  return deduplicateStoragePaths(combined, MAX_RECENT_STORAGE_PATHS);
+}
+
+function persistRecentStoragePaths(candidates) {
+  const deduped = deduplicateStoragePaths(candidates, MAX_RECENT_STORAGE_PATHS);
+  if (deduped.length > 0) {
+    safeStorageSet(LAST_STORAGE_PATH_KEY, deduped[0]);
+    safeStorageSet(RECENT_STORAGE_PATHS_KEY, JSON.stringify(deduped));
+  } else {
+    safeStorageRemove(LAST_STORAGE_PATH_KEY);
+    safeStorageRemove(RECENT_STORAGE_PATHS_KEY);
+  }
+  return deduped;
+}
+
 function delay(ms, signal) {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      cleanup();
-      resolve();
-    }, ms);
+    let timer = null;
 
     const onAbort = () => {
       cleanup();
@@ -81,7 +152,7 @@ function delay(ms, signal) {
     };
 
     const cleanup = () => {
-      clearTimeout(timer);
+      if (timer !== null) clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
     };
 
@@ -92,6 +163,11 @@ function delay(ms, signal) {
       }
       signal.addEventListener('abort', onAbort, { once: true });
     }
+
+    timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, ms);
   });
 }
 
@@ -168,6 +244,10 @@ async function sha256Hex(bufferLike) {
   }
 
   return sha256Fallback(bufferLike);
+}
+
+async function hashArrayBuffer(bufferLike) {
+  return sha256Hex(bufferLike);
 }
 
 async function sha256Text(value) {
@@ -249,10 +329,70 @@ async function hashChunkBlob(chunkBlob) {
   try {
     return await hashWorkerPool.hashBuffer(buffer);
   } catch {
-    hashWorkerPool.destroy();
+    hashWorkerPool?.destroy();
     hashWorkerPool = null;
     return sha256Hex(await chunkBlob.arrayBuffer());
   }
+}
+
+async function deriveUp2kFileHash(chunkHashes, fileSize) {
+  if (!fileSize || fileSize === 0 || !Array.isArray(chunkHashes) || chunkHashes.length === 0) {
+    return 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+  }
+  if (chunkHashes.length === 1) {
+    return String(chunkHashes[0]).toLowerCase();
+  }
+  const encoded = new TextEncoder().encode(chunkHashes.join(':'));
+  return (await hashArrayBuffer(encoded.buffer)).toLowerCase();
+}
+
+async function computeFileUp2kHashes(file, signal = null, onProgress = null) {
+  if (signal && signal.aborted) {
+    throw new DOMException('Upload cancelled', 'AbortError');
+  }
+
+  if (!file || file.size === 0) {
+    return {
+      fileHash: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+      chunkHashes: []
+    };
+  }
+
+  const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+  const chunkHashes = new Array(totalChunks);
+  const chunkIndices = Array.from({ length: totalChunks }, (_, i) => i);
+  const concurrency = Math.max(1, HASH_WORKER_POOL_SIZE);
+  let completedCount = 0;
+
+  await runPool(chunkIndices, concurrency, async chunkIndex => {
+    if (signal && signal.aborted) {
+      throw new DOMException('Upload cancelled', 'AbortError');
+    }
+
+    const start = chunkIndex * CHUNK_SIZE;
+    const end = Math.min(start + CHUNK_SIZE, file.size);
+    const chunkBlob = file.slice(start, end);
+    const chunkHash = (await hashChunkBlob(chunkBlob)).toLowerCase();
+
+    if (signal && signal.aborted) {
+      throw new DOMException('Upload cancelled', 'AbortError');
+    }
+
+    chunkHashes[chunkIndex] = chunkHash;
+    completedCount++;
+
+    if (typeof onProgress === 'function') {
+      onProgress(completedCount, totalChunks);
+    }
+  });
+
+  const fileHash = await deriveUp2kFileHash(chunkHashes, file.size);
+
+  if (signal && signal.aborted) {
+    throw new DOMException('Upload cancelled', 'AbortError');
+  }
+
+  return { fileHash, chunkHashes };
 }
 
 function buildUploadConfig(file) {
@@ -377,15 +517,125 @@ async function runPool(items, concurrency, worker) {
   await Promise.all(runners);
 }
 
+const MAX_TEXT_PREVIEW_BYTES = 256 * 1024;
+const MAX_RENDERED_FOLDER_ITEMS = 200;
+const TEXT_PREVIEW_EXTENSIONS = new Set([
+  '.txt', '.json', '.md', '.log', '.csv', '.tsv',
+  '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx',
+  '.py', '.rs', '.go', '.c', '.cpp', '.h', '.hpp',
+  '.java', '.cs', '.php', '.rb', '.lua', '.sql',
+  '.sh', '.bash', '.bat', '.cmd', '.ps1',
+  '.yaml', '.yml', '.toml', '.ini', '.conf', '.cfg',
+  '.env', '.xml', '.html', '.htm', '.css', '.scss',
+  '.gitignore'
+]);
+const TEXT_PREVIEW_BASENAMES = new Set([
+  'dockerfile', 'makefile', 'license', 'readme', '.gitignore', '.env'
+]);
+const NON_TEXT_EXTENSION_REGEX = /\.(mp4|webm|ogg|mp3|wav|flac|aac|m4a|jpg|jpeg|png|gif|webp|bmp|ico|avif|zip|rar|7z|tar|gz|bz2|xz|zst|exe|msi|dll|so|dylib|bin|apk|deb|rpm|pdf|doc|docx|xls|xlsx|ppt|pptx|iso|dmg|img|wasm|pyc|class|o|obj|sqlite|sqlite3|db|woff|woff2|ttf|otf|eot)$/i;
+
+function isTextPreviewable(fileName) {
+  if (typeof fileName !== 'string') return false;
+  const base = fileName.trim().split(/[\\/]/).pop().toLowerCase();
+  if (!base) return false;
+  if (TEXT_PREVIEW_BASENAMES.has(base)) return true;
+  const dotIndex = base.lastIndexOf('.');
+  if (dotIndex >= 0) {
+    const ext = base.slice(dotIndex);
+    if (TEXT_PREVIEW_EXTENSIONS.has(ext)) return true;
+  }
+  if (
+    /^(dockerfile|makefile|license|readme|\.gitignore|\.env)([._-].+)$/i.test(base) &&
+    !NON_TEXT_EXTENSION_REGEX.test(base)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const index = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+  return `${(bytes / Math.pow(1024, index)).toFixed(index === 0 ? 0 : 2)} ${units[index]}`;
+}
+
+function trimIncompleteUtf8Tail(bytes) {
+  const len = bytes.byteLength;
+  if (len === 0) return bytes;
+  let i = len - 1;
+  while (i >= 0 && i >= len - 4 && (bytes[i] & 0xc0) === 0x80) {
+    i--;
+  }
+  if (i < 0 || i < len - 4) {
+    return bytes;
+  }
+  const lead = bytes[i];
+  let expectedLength = 1;
+  if ((lead & 0x80) === 0x00) expectedLength = 1;
+  else if ((lead & 0xe0) === 0xc0) expectedLength = 2;
+  else if ((lead & 0xf0) === 0xe0) expectedLength = 3;
+  else if ((lead & 0xf8) === 0xf0) expectedLength = 4;
+  else return bytes.subarray(0, i);
+
+  const actualLength = len - i;
+  if (actualLength < expectedLength) {
+    return bytes.subarray(0, i);
+  }
+  return bytes;
+}
+
+async function copyTextToClipboard(text) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fallback to hidden textarea copy for non-secure LAN HTTP contexts
+    }
+  }
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.top = '-9999px';
+  textarea.style.left = '-9999px';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+  textarea.focus();
+  textarea.select();
+  if (typeof textarea.setSelectionRange === 'function') {
+    textarea.setSelectionRange(0, textarea.value.length);
+  }
+  let copied = false;
+  try {
+    if (typeof document.execCommand === 'function') {
+      const result = document.execCommand('copy');
+      copied = result !== false;
+    }
+  } finally {
+    if (textarea.parentNode) {
+      textarea.parentNode.removeChild(textarea);
+    } else if (typeof textarea.remove === 'function') {
+      textarea.remove();
+    }
+  }
+  return copied;
+}
+
 document.addEventListener('DOMContentLoaded', () => {
   const adminWarning = document.getElementById('adminWarning');
   const hostDirSetupCard = document.getElementById('hostDirSetupCard');
   const mainContent = document.getElementById('mainContent');
   const notConfigured = document.getElementById('notConfigured');
   const fileTransfer = document.getElementById('fileTransfer');
+  const adminShutdownGroup = document.getElementById('adminShutdownGroup');
+  const stopKeepFilesBtn = document.getElementById('stopKeepFilesBtn');
   const shutdownBtn = document.getElementById('shutdownBtn');
   const hostDirectoryInput = document.getElementById('hostDirectoryInput');
   const setStorageBtn = document.getElementById('setStorageBtn');
+  const recentStoragePathsContainer = document.getElementById('recentStoragePathsContainer');
+  const recentStoragePathsList = document.getElementById('recentStoragePathsList');
   const uploadArea = document.getElementById('uploadArea');
   const fileInput = document.getElementById('fileInput');
   const folderInput = document.getElementById('folderInput');
@@ -396,8 +646,126 @@ document.addEventListener('DOMContentLoaded', () => {
   const modal = document.getElementById('preview-modal');
   const modalContent = document.getElementById('preview-content');
   let storageConfigured = false;
+  const isLocalHostFallback = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(window.location.hostname) || window.location.hostname === '';
+  let isAdminClient = isLocalHostFallback;
+  let recentStoragePaths = loadLocalRecentStoragePaths();
+  let hostInputEditedByUser = false;
+  let lastAutoFilledPath = '';
+  let lastClientSavedPath = null;
+  const removedRecentStoragePathKeys = new Set();
+  const activeUploadIds = new Set();
+  const knownUploadedFileSizes = new Set();
   let filesList = [];
   let renderQueued = false;
+  let activePreviewRequestId = 0;
+
+  function syncActiveRecentPathChip() {
+    if (!recentStoragePathsList) return;
+    const currentKey = normalizeStoragePathForCompare(hostDirectoryInput ? hostDirectoryInput.value : '');
+    const chips = recentStoragePathsList.querySelectorAll('.recent-path-chip');
+    chips.forEach(chip => {
+      const chipPath = chip.getAttribute('data-path') || '';
+      const isMatch = Boolean(currentKey && normalizeStoragePathForCompare(chipPath) === currentKey);
+      chip.classList.toggle('active', isMatch);
+    });
+  }
+
+  function renderRecentStoragePaths() {
+    if (!recentStoragePathsContainer || !recentStoragePathsList) return;
+    if (!isAdminClient || storageConfigured || !Array.isArray(recentStoragePaths) || recentStoragePaths.length === 0) {
+      recentStoragePathsContainer.style.display = 'none';
+      recentStoragePathsList.innerHTML = '';
+      return;
+    }
+
+    recentStoragePathsContainer.style.display = 'flex';
+    recentStoragePathsList.innerHTML = '';
+    const currentKey = normalizeStoragePathForCompare(hostDirectoryInput ? hostDirectoryInput.value : '');
+
+    recentStoragePaths.forEach(pathValue => {
+      const chip = document.createElement('div');
+      chip.className = 'recent-path-chip';
+      chip.setAttribute('data-path', pathValue);
+      if (currentKey && normalizeStoragePathForCompare(pathValue) === currentKey) {
+        chip.classList.add('active');
+      }
+
+      const selectBtn = document.createElement('button');
+      selectBtn.type = 'button';
+      selectBtn.className = 'recent-path-select';
+      selectBtn.textContent = pathValue;
+      selectBtn.title = pathValue;
+      selectBtn.setAttribute('data-path', pathValue);
+      selectBtn.addEventListener('click', () => {
+        if (hostDirectoryInput) {
+          hostDirectoryInput.value = pathValue;
+          hostInputEditedByUser = true;
+          syncActiveRecentPathChip();
+          hostDirectoryInput.focus();
+        }
+        const storageErrorEl = document.getElementById('storageError');
+        if (storageErrorEl) {
+          storageErrorEl.style.display = 'none';
+        }
+        if (globalMessage && globalMessage.classList.contains('message-error')) {
+          globalMessage.style.display = 'none';
+        }
+      });
+
+      const removeBtn = document.createElement('button');
+      removeBtn.type = 'button';
+      removeBtn.className = 'recent-path-remove';
+      removeBtn.textContent = '×';
+      removeBtn.title = 'Remove from recent folders';
+      removeBtn.setAttribute('aria-label', `Remove ${pathValue} from recent folders`);
+      removeBtn.setAttribute('data-path', pathValue);
+      removeBtn.addEventListener('click', event => {
+        event.stopPropagation();
+        event.preventDefault();
+        const removeKey = normalizeStoragePathForCompare(pathValue);
+        if (removeKey) {
+          removedRecentStoragePathKeys.add(removeKey);
+          if (lastClientSavedPath && normalizeStoragePathForCompare(lastClientSavedPath) === removeKey) {
+            lastClientSavedPath = null;
+          }
+        }
+        const remaining = recentStoragePaths.filter(item => normalizeStoragePathForCompare(item) !== removeKey);
+        recentStoragePaths = persistRecentStoragePaths(remaining);
+        try {
+          Promise.resolve(
+            fetch('/api/recent-storage/remove', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ path: pathValue })
+            })
+          ).catch(() => {});
+        } catch {
+          // Ignore network/mock errors when syncing recent path removal
+        }
+
+        if (hostDirectoryInput && normalizeStoragePathForCompare(hostDirectoryInput.value) === removeKey) {
+          const fallbackPath = recentStoragePaths[0] || '';
+          hostDirectoryInput.value = fallbackPath;
+          lastAutoFilledPath = fallbackPath;
+        }
+        renderRecentStoragePaths();
+      });
+
+      chip.appendChild(selectBtn);
+      chip.appendChild(removeBtn);
+      recentStoragePathsList.appendChild(chip);
+    });
+  }
+
+  function syncKnownUploadedFileSizes() {
+    knownUploadedFileSizes.clear();
+    if (!Array.isArray(filesList)) return;
+    for (const item of filesList) {
+      if (item && !item.isDirectory && item.type !== 'folder' && Number.isFinite(Number(item.size))) {
+        knownUploadedFileSizes.add(Number(item.size));
+      }
+    }
+  }
 
   function showMessage(message, type = 'success') {
     globalMessage.textContent = message;
@@ -425,10 +793,9 @@ document.addEventListener('DOMContentLoaded', () => {
     } else {
       filesList.unshift(file);
     }
-  }
-
-  async function fetchAdminJson(url, options = {}, promptMessage = '') {
-    return await fetchJson(url, options);
+    if (file && !file.isDirectory && file.type !== 'folder' && Number.isFinite(Number(file.size))) {
+      knownUploadedFileSizes.add(Number(file.size));
+    }
   }
 
   function isMedia(name) {
@@ -436,10 +803,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function formatSize(bytes) {
-    if (!bytes) return '0 B';
-    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-    const index = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
-    return `${(bytes / Math.pow(1024, index)).toFixed(index === 0 ? 0 : 2)} ${units[index]}`;
+    return formatBytes(bytes);
   }
 
   function renderHeaderTitle(title, iconMarkup = '') {
@@ -452,38 +816,98 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function updateUI() {
-    const isLocalHost = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(window.location.hostname) || window.location.hostname === '';
+    const isLocalHost = isAdminClient;
 
     if (!storageConfigured) {
+      if (adminShutdownGroup) adminShutdownGroup.style.display = 'none';
+      if (stopKeepFilesBtn) stopKeepFilesBtn.style.display = 'none';
+      if (shutdownBtn) shutdownBtn.style.display = 'none';
       if (isLocalHost) {
         hostDirSetupCard.style.display = 'block';
         adminWarning.style.display = 'block';
         mainContent.style.display = 'none';
+        if (hostDirectoryInput && !hostInputEditedByUser && !hostDirectoryInput.value.trim() && recentStoragePaths.length > 0) {
+          hostDirectoryInput.value = recentStoragePaths[0];
+          lastAutoFilledPath = recentStoragePaths[0];
+        }
       } else {
         hostDirSetupCard.style.display = 'none';
         adminWarning.style.display = 'none';
         mainContent.style.display = 'block';
         notConfigured.style.display = 'block';
         fileTransfer.style.display = 'none';
-        shutdownBtn.style.display = 'none';
       }
+      renderRecentStoragePaths();
       return;
     }
 
     hostDirSetupCard.style.display = 'none';
     adminWarning.style.display = 'none';
+    renderRecentStoragePaths();
     mainContent.style.display = 'block';
     notConfigured.style.display = 'none';
     fileTransfer.style.display = 'block';
-    shutdownBtn.style.display = isLocalHost ? 'block' : 'none';
+    if (adminShutdownGroup) adminShutdownGroup.style.display = isLocalHost ? 'flex' : 'none';
+    if (stopKeepFilesBtn) stopKeepFilesBtn.style.display = isLocalHost ? 'block' : 'none';
+    if (shutdownBtn) shutdownBtn.style.display = isLocalHost ? 'block' : 'none';
     queueRender();
   }
 
   async function fetchStatus() {
     try {
       const data = await fetchJson('/api/status');
-      storageConfigured = Boolean(data.storageConfigured);
+      storageConfigured = Boolean(data.storageConfigured ?? data.isConfigured);
+      if (typeof data.isAdmin === 'boolean') {
+        isAdminClient = isLocalHostFallback && Boolean(data.isAdmin);
+      } else {
+        isAdminClient = isLocalHostFallback;
+      }
+      if (isAdminClient) {
+        const serverPaths = [];
+        if (lastClientSavedPath) {
+          serverPaths.push(lastClientSavedPath);
+        }
+        if (typeof data.storagePath === 'string' && data.storagePath.trim()) {
+          serverPaths.push(data.storagePath.trim());
+        }
+        if (typeof data.lastStoragePath === 'string' && data.lastStoragePath.trim()) {
+          serverPaths.push(data.lastStoragePath.trim());
+        }
+        if (Array.isArray(data.recentStoragePaths)) {
+          for (const item of data.recentStoragePaths) {
+            if (typeof item === 'string' && item.trim()) {
+              serverPaths.push(item.trim());
+            }
+          }
+        }
+        const filteredServerPaths = serverPaths.filter(item => {
+          const key = normalizeStoragePathForCompare(item);
+          return key && !removedRecentStoragePathKeys.has(key);
+        });
+        const localPaths = loadLocalRecentStoragePaths().filter(item => {
+          const key = normalizeStoragePathForCompare(item);
+          return key && !removedRecentStoragePathKeys.has(key);
+        });
+        recentStoragePaths = persistRecentStoragePaths([...filteredServerPaths, ...localPaths]);
+        const currentInputVal = hostDirectoryInput ? hostDirectoryInput.value.trim() : '';
+        if (
+          !storageConfigured &&
+          hostDirectoryInput &&
+          !hostInputEditedByUser &&
+          (!currentInputVal || hostDirectoryInput.value === lastAutoFilledPath)
+        ) {
+          const serverLast = (typeof data.lastStoragePath === 'string' && data.lastStoragePath.trim() && !removedRecentStoragePathKeys.has(normalizeStoragePathForCompare(data.lastStoragePath)))
+            ? data.lastStoragePath.trim()
+            : '';
+          const preferredPath = serverLast || (recentStoragePaths[0] || '');
+          if (preferredPath) {
+            hostDirectoryInput.value = preferredPath;
+            lastAutoFilledPath = preferredPath;
+          }
+        }
+      }
       filesList = Array.isArray(data.files) ? data.files : [];
+      syncKnownUploadedFileSizes();
     } catch (error) {
       console.error(error);
       showMessage(error.message || 'Unable to fetch status', 'error');
@@ -492,19 +916,445 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  function showPreviewModal(id, name) {
+  function createBackToFolderButton(onBackToFolder) {
+    const backBtn = document.createElement('button');
+    backBtn.type = 'button';
+    backBtn.className = 'btn-sm back-to-folder-btn';
+    backBtn.textContent = '← Back to Folder';
+    backBtn.addEventListener('click', () => {
+      onBackToFolder();
+    });
+    return backBtn;
+  }
+
+  function createMediaTopBar(title, onBackToFolder) {
+    const topBar = document.createElement('div');
+    topBar.className = 'text-preview-toolbar preview-media-topbar';
+    topBar.appendChild(createBackToFolderButton(onBackToFolder));
+    const titleEl = document.createElement('span');
+    titleEl.className = 'text-preview-title';
+    titleEl.textContent = title;
+    topBar.appendChild(titleEl);
+    return topBar;
+  }
+
+  async function showPreviewModal(id, name, knownSize, options = {}) {
+    const requestId = ++activePreviewRequestId;
     modal.style.display = 'flex';
-    const url = `/files/${encodeURIComponent(id)}?preview=true`;
+    modalContent.innerHTML = '';
+    const url = options?.customPreviewUrl || `/files/${encodeURIComponent(id)}?preview=true`;
+    const hasBackCallback = typeof options?.onBackToFolder === 'function';
+
     if (/\.(mp4|webm|ogg)$/i.test(name)) {
-      modalContent.innerHTML = `<video controls autoplay style="max-width:100%; max-height:90vh; border-radius:8px;"><source src="${url}"></video>`;
+      modalContent.innerHTML = `<video controls autoplay style="max-width:100%; max-height:90vh; border-radius:8px;"><source src="${escapeHTML(url)}"></video>`;
+      if (hasBackCallback) {
+        modalContent.prepend(createMediaTopBar(name, options.onBackToFolder));
+      }
+      return;
     } else if (/\.(jpg|jpeg|png|gif|webp)$/i.test(name)) {
-      modalContent.innerHTML = `<img src="${url}" style="max-width:100%; max-height:90vh; object-fit:contain; border-radius:8px;">`;
+      modalContent.innerHTML = `<img src="${escapeHTML(url)}" style="max-width:100%; max-height:90vh; object-fit:contain; border-radius:8px;">`;
+      if (hasBackCallback) {
+        modalContent.prepend(createMediaTopBar(name, options.onBackToFolder));
+      }
+      return;
     } else if (/\.(mp3|wav)$/i.test(name)) {
-      modalContent.innerHTML = `<audio controls autoplay><source src="${url}"></audio>`;
+      modalContent.innerHTML = `<audio controls autoplay><source src="${escapeHTML(url)}"></audio>`;
+      if (hasBackCallback) {
+        modalContent.prepend(createMediaTopBar(name, options.onBackToFolder));
+      }
+      return;
+    } else if (!isTextPreviewable(name)) {
+      if (hasBackCallback) {
+        modalContent.appendChild(createMediaTopBar(name, options.onBackToFolder));
+      }
+      return;
+    }
+
+    try {
+      const res = await fetch(url, {
+        headers: { Range: 'bytes=0-262143' },
+        cache: 'no-store'
+      });
+      if (requestId !== activePreviewRequestId || modal.style.display === 'none') {
+        return;
+      }
+      if (!res.ok && res.status !== 206) {
+        throw new Error(`Preview request failed (${res.status})`);
+      }
+
+      const contentRange = res.headers?.get?.('Content-Range') ||
+        res.headers?.get?.('content-range') ||
+        res.headers?.['Content-Range'] ||
+        res.headers?.['content-range'] ||
+        '';
+      const rangeMatch = /\/(\d+)\s*$/.exec(contentRange);
+      const parsedTotal = rangeMatch ? Number(rangeMatch[1]) : NaN;
+      const buffer = await res.arrayBuffer();
+      if (requestId !== activePreviewRequestId || modal.style.display === 'none') {
+        return;
+      }
+
+      const rawBytes = new Uint8Array(buffer);
+      const bytes = rawBytes.byteLength > MAX_TEXT_PREVIEW_BYTES
+        ? rawBytes.subarray(0, MAX_TEXT_PREVIEW_BYTES)
+        : rawBytes;
+      const fallbackSize = Number.isFinite(Number(knownSize)) && Number(knownSize) > 0
+        ? Number(knownSize)
+        : rawBytes.byteLength;
+      const totalSize = Number.isFinite(parsedTotal) && parsedTotal >= 0
+        ? parsedTotal
+        : Math.max(fallbackSize, rawBytes.byteLength);
+
+      let hasNullByte = false;
+      for (let i = 0; i < bytes.byteLength; i++) {
+        if (bytes[i] === 0) {
+          hasNullByte = true;
+          break;
+        }
+      }
+
+      modalContent.innerHTML = '';
+
+      if (hasNullByte) {
+        if (hasBackCallback) {
+          modalContent.appendChild(createMediaTopBar(name, options.onBackToFolder));
+        }
+        const binaryWarning = document.createElement('div');
+        binaryWarning.className = 'preview-binary-warning';
+        binaryWarning.textContent = 'Binary file detected — cannot preview as raw text';
+        modalContent.appendChild(binaryWarning);
+        return;
+      }
+
+      const isTruncated = totalSize > MAX_TEXT_PREVIEW_BYTES ||
+        (bytes.byteLength >= MAX_TEXT_PREVIEW_BYTES && totalSize > bytes.byteLength) ||
+        totalSize > bytes.byteLength;
+      const safeBytes = (isTruncated || bytes.byteLength >= MAX_TEXT_PREVIEW_BYTES)
+        ? trimIncompleteUtf8Tail(bytes)
+        : bytes;
+      let decodedText = new TextDecoder('utf-8', { fatal: false }).decode(safeBytes);
+      decodedText = decodedText.replace(/\uFFFD+$/, '');
+
+      const container = document.createElement('div');
+      container.className = 'text-preview-container';
+
+      const toolbar = document.createElement('div');
+      toolbar.className = 'text-preview-toolbar';
+
+      if (hasBackCallback) {
+        toolbar.appendChild(createBackToFolderButton(options.onBackToFolder));
+      }
+
+      const titleEl = document.createElement('span');
+      titleEl.className = 'text-preview-title';
+      titleEl.textContent = name;
+      toolbar.appendChild(titleEl);
+
+      const actionsEl = document.createElement('div');
+      actionsEl.className = 'text-preview-actions';
+
+      const preEl = document.createElement('pre');
+      preEl.className = 'text-preview-pre';
+      const codeEl = document.createElement('code');
+      codeEl.className = 'text-preview-code';
+      codeEl.textContent = decodedText;
+      preEl.appendChild(codeEl);
+
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'btn-sm copy-preview-btn';
+      copyBtn.textContent = 'Copy';
+      copyBtn.addEventListener('click', async () => {
+        try {
+          const copied = await copyTextToClipboard(codeEl.textContent);
+          if (!copied) {
+            throw new Error('Copy command failed');
+          }
+          copyBtn.textContent = 'Copied!';
+          showMessage('Copied to clipboard!');
+          setTimeout(() => {
+            copyBtn.textContent = 'Copy';
+          }, 2000);
+        } catch {
+          showMessage('Failed to copy to clipboard', 'error');
+        }
+      });
+      actionsEl.appendChild(copyBtn);
+
+      if (/\.json$/i.test(name)) {
+        const formatJsonBtn = document.createElement('button');
+        formatJsonBtn.type = 'button';
+        formatJsonBtn.className = 'btn-sm format-json-btn';
+        formatJsonBtn.textContent = 'Format JSON';
+        formatJsonBtn.addEventListener('click', () => {
+          try {
+            const formatted = JSON.stringify(JSON.parse(codeEl.textContent), null, 2);
+            codeEl.textContent = formatted;
+            showMessage('JSON formatted.');
+          } catch (err) {
+            showMessage('Invalid JSON syntax: ' + err.message, 'error');
+          }
+        });
+        actionsEl.appendChild(formatJsonBtn);
+      }
+
+      toolbar.appendChild(actionsEl);
+      container.appendChild(toolbar);
+
+      if (totalSize > MAX_TEXT_PREVIEW_BYTES || (bytes.byteLength >= MAX_TEXT_PREVIEW_BYTES && totalSize > bytes.byteLength)) {
+        const bannerEl = document.createElement('div');
+        bannerEl.className = 'preview-truncation-banner';
+        bannerEl.textContent = `Showing first 256 KB of ${formatBytes(totalSize)} — Download to view full file`;
+        container.appendChild(bannerEl);
+      }
+
+      container.appendChild(preEl);
+      modalContent.appendChild(container);
+    } catch (error) {
+      if (requestId !== activePreviewRequestId || modal.style.display === 'none') {
+        return;
+      }
+      modalContent.innerHTML = '';
+      if (hasBackCallback) {
+        modalContent.appendChild(createMediaTopBar(name, options.onBackToFolder));
+      }
+      const errBox = document.createElement('div');
+      errBox.className = 'preview-binary-warning';
+      errBox.textContent = error.message || 'Unable to preview file';
+      modalContent.appendChild(errBox);
+      showMessage(error.message || 'Unable to preview file', 'error');
+    }
+  }
+
+  async function showFolderBrowseModal(folderId, folderName, initialFilter = '', cachedTreeData = null) {
+    const resolvedFolderName = folderName || cachedTreeData?.name || 'folder';
+
+    function renderFolderBrowser(data, filterText = '') {
+      ++activePreviewRequestId;
+      modal.style.display = 'flex';
+      modalContent.innerHTML = '';
+
+      const items = Array.isArray(data?.items) ? data.items : [];
+      const displayTitle = folderName || data?.name || resolvedFolderName;
+
+      const container = document.createElement('div');
+      container.className = 'folder-browser-container';
+
+      const header = document.createElement('div');
+      header.className = 'folder-browser-header';
+
+      const titleEl = document.createElement('span');
+      titleEl.className = 'folder-browser-title';
+      titleEl.textContent = `📁 ${displayTitle}`;
+
+      const badgeEl = document.createElement('span');
+      badgeEl.className = 'folder-browser-badge';
+      badgeEl.textContent = `${items.length} file${items.length === 1 ? '' : 's'}${data?.truncated ? ' (capped at 2,000)' : ''}`;
+
+      const downloadZipBtn = document.createElement('button');
+      downloadZipBtn.type = 'button';
+      downloadZipBtn.className = 'btn-sm download-btn folder-download-zip-btn';
+      downloadZipBtn.textContent = 'Download ZIP';
+      downloadZipBtn.title = 'Download Folder ZIP';
+      downloadZipBtn.addEventListener('click', async () => {
+        if (downloadZipBtn.disabled) return;
+        const originalText = downloadZipBtn.textContent;
+        downloadZipBtn.disabled = true;
+        downloadZipBtn.textContent = 'Preparing...';
+
+        try {
+          const prepareUrl = `/api/extract/${encodeURIComponent(folderId)}?prepare=1`;
+          const res = await fetch(prepareUrl, { cache: 'no-store' });
+          if (!res.ok) {
+            const errData = typeof res?.json === 'function' ? await res.json().catch(() => ({})) : {};
+            throw new Error(errData?.error || `Failed to prepare folder download (${res.status})`);
+          }
+
+          const prepData = typeof res?.json === 'function' ? await res.json().catch(() => ({})) : {};
+          const zipName = prepData?.fileName || `${displayTitle}.zip`;
+          triggerBackgroundDownload('/api/extract/' + encodeURIComponent(folderId) + '?stream=1', zipName);
+        } catch (err) {
+          console.error(err);
+          showMessage(err.message || 'Failed to prepare folder download.', 'error');
+        } finally {
+          downloadZipBtn.disabled = false;
+          downloadZipBtn.textContent = originalText;
+        }
+      });
+
+      header.appendChild(titleEl);
+      header.appendChild(badgeEl);
+      header.appendChild(downloadZipBtn);
+      container.appendChild(header);
+
+      if (data?.truncated) {
+        const bannerEl = document.createElement('div');
+        bannerEl.className = 'preview-truncation-banner';
+        bannerEl.textContent = 'Folder has more than 2,000 files — showing first 2,000 items. Download ZIP for full folder.';
+        container.appendChild(bannerEl);
+      }
+
+      const searchWrap = document.createElement('div');
+      searchWrap.className = 'folder-browser-search-wrap';
+
+      const searchInput = document.createElement('input');
+      searchInput.type = 'search';
+      searchInput.className = 'folder-search-input';
+      searchInput.placeholder = 'Filter files by name or path...';
+      searchInput.autocomplete = 'off';
+      searchInput.value = filterText || '';
+
+      searchWrap.appendChild(searchInput);
+      container.appendChild(searchWrap);
+
+      const listEl = document.createElement('div');
+      listEl.className = 'folder-tree-list';
+      container.appendChild(listEl);
+
+      function renderRows(query) {
+        listEl.innerHTML = '';
+        const normalizedQuery = String(query || '').trim().toLowerCase();
+        const filtered = normalizedQuery
+          ? items.filter(item => String(item.path || item.name || '').toLowerCase().includes(normalizedQuery))
+          : items;
+
+        if (filtered.length === 0) {
+          const emptyEl = document.createElement('div');
+          emptyEl.className = 'folder-tree-empty';
+          emptyEl.textContent = 'No matching files found.';
+          listEl.appendChild(emptyEl);
+          return;
+        }
+
+        const fragment = document.createDocumentFragment();
+        const renderCount = Math.min(filtered.length, MAX_RENDERED_FOLDER_ITEMS);
+
+        for (let i = 0; i < renderCount; i++) {
+          const item = filtered[i];
+          const itemPath = String(item.path || item.name || '');
+          const itemName = String(item.name || itemPath.split('/').pop() || '');
+
+          const row = document.createElement('div');
+          row.className = 'folder-tree-row';
+
+          const info = document.createElement('div');
+          info.className = 'folder-tree-info';
+
+          const pathEl = document.createElement('span');
+          pathEl.className = 'folder-tree-path';
+          pathEl.textContent = itemPath;
+          pathEl.title = itemPath;
+
+          const sizeEl = document.createElement('span');
+          sizeEl.className = 'folder-tree-size';
+          sizeEl.textContent = formatBytes(Number(item.size) || 0);
+
+          info.appendChild(pathEl);
+          info.appendChild(sizeEl);
+
+          const actions = document.createElement('div');
+          actions.className = 'folder-tree-actions';
+
+          const isSubfilePreviewable = /\.(mp4|webm|ogg|mp3|wav|jpg|jpeg|png|gif|webp)$/i.test(itemName) || isTextPreviewable(itemName);
+          if (isSubfilePreviewable) {
+            const viewBtn = document.createElement('button');
+            viewBtn.type = 'button';
+            viewBtn.className = 'preview-btn btn-sm folder-item-view-btn';
+            viewBtn.textContent = 'View';
+            viewBtn.addEventListener('click', () => {
+              const activeQuery = searchInput.value;
+              const subfilePreviewUrl = `/api/folders/${encodeURIComponent(folderId)}/file?path=${encodeURIComponent(itemPath)}&preview=true`;
+              showPreviewModal(folderId, itemName, item.size, {
+                customPreviewUrl: subfilePreviewUrl,
+                onBackToFolder: () => {
+                  renderFolderBrowser(data, activeQuery);
+                }
+              });
+            });
+            actions.appendChild(viewBtn);
+          }
+
+          const downloadBtn = document.createElement('button');
+          downloadBtn.type = 'button';
+          downloadBtn.className = 'download-btn btn-sm folder-item-download-btn';
+          downloadBtn.textContent = 'Download';
+          downloadBtn.addEventListener('click', () => {
+            triggerBackgroundDownload(
+              '/api/folders/' + encodeURIComponent(folderId) + '/file?path=' + encodeURIComponent(itemPath) + '&preview=false',
+              itemName
+            );
+          });
+          actions.appendChild(downloadBtn);
+
+          row.appendChild(info);
+          row.appendChild(actions);
+          fragment.appendChild(row);
+        }
+
+        if (filtered.length > MAX_RENDERED_FOLDER_ITEMS) {
+          const capNotice = document.createElement('div');
+          capNotice.className = 'folder-tree-cap-notice';
+          capNotice.textContent = `Showing first 200 of ${filtered.length} matching files — refine filter to see specific files.`;
+          fragment.appendChild(capNotice);
+        }
+
+        listEl.appendChild(fragment);
+      }
+
+      const onFilterInput = () => {
+        renderRows(searchInput.value);
+      };
+      searchInput.addEventListener('input', onFilterInput);
+      searchInput.addEventListener('search', onFilterInput);
+
+      renderRows(filterText);
+      modalContent.appendChild(container);
+    }
+
+    if (cachedTreeData && typeof cachedTreeData === 'object') {
+      renderFolderBrowser(cachedTreeData, initialFilter);
+      return;
+    }
+
+    const requestId = ++activePreviewRequestId;
+    modal.style.display = 'flex';
+    modalContent.innerHTML = '';
+    const loadingEl = document.createElement('div');
+    loadingEl.className = 'folder-browser-loading';
+    loadingEl.textContent = 'Loading folder contents...';
+    modalContent.appendChild(loadingEl);
+
+    try {
+      const res = await fetch(`/api/folders/${encodeURIComponent(folderId)}/tree`, {
+        cache: 'no-store'
+      });
+      if (requestId !== activePreviewRequestId || modal.style.display === 'none') {
+        return;
+      }
+      if (!res.ok) {
+        const errPayload = await res.json().catch(() => ({}));
+        throw new Error(errPayload?.error || `Failed to load folder contents (${res.status})`);
+      }
+      const data = await res.json();
+      if (requestId !== activePreviewRequestId || modal.style.display === 'none') {
+        return;
+      }
+      renderFolderBrowser(data, initialFilter);
+    } catch (error) {
+      if (requestId !== activePreviewRequestId || modal.style.display === 'none') {
+        return;
+      }
+      modalContent.innerHTML = '';
+      const errBox = document.createElement('div');
+      errBox.className = 'preview-binary-warning';
+      errBox.textContent = error.message || 'Unable to load folder contents';
+      modalContent.appendChild(errBox);
+      showMessage(error.message || 'Unable to load folder contents', 'error');
     }
   }
 
   function closePreviewModal() {
+    activePreviewRequestId++;
     modal.style.display = 'none';
     modalContent.innerHTML = '';
   }
@@ -513,11 +1363,16 @@ document.addEventListener('DOMContentLoaded', () => {
   modal.addEventListener('click', (e) => {
     if (e.target === modal) closePreviewModal();
   });
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && modal.style.display === 'flex') {
+      closePreviewModal();
+    }
+  });
 
-  function triggerBackgroundDownload(url) {
+  function triggerBackgroundDownload(url, fileName = '') {
     const a = document.createElement('a');
     a.href = url;
-    a.download = '';
+    a.download = fileName || '';
     a.style.display = 'none';
     document.body.appendChild(a);
     a.click();
@@ -537,12 +1392,17 @@ document.addEventListener('DOMContentLoaded', () => {
     const fragment = document.createDocumentFragment();
 
     filesList.forEach(file => {
-      const isFolder = file.type === 'folder';
-      const isLocalHost = ['localhost', '127.0.0.1'].includes(window.location.hostname);
+      const isFolder = Boolean(file.isDirectory) || file.type === 'folder';
+      const displayName = file.name || (isFolder ? 'folder' : '');
+      const isLocalHost = isAdminClient;
+      const isPreviewable = !isFolder && (/\.(mp4|webm|ogg|jpg|jpeg|png|gif|webp|mp3|wav)$/i.test(file.name) || isTextPreviewable(file.name));
       const fileCard = document.createElement('div');
       fileCard.className = 'file-card';
       const dt = new Date(file.timestamp);
       const timeLabel = `${dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} ${dt.toLocaleDateString()}`;
+      const folderAttrs = isFolder
+        ? ` data-folder-id="${escapeHTML(file.id)}" data-href="/api/extract/${encodeURIComponent(file.id)}" data-download="${escapeHTML(`${file.name || 'folder'}.zip`)}"`
+        : '';
 
       fileCard.innerHTML = `
         <div class="file-header" title="${escapeHTML(file.name)}">
@@ -555,8 +1415,9 @@ document.addEventListener('DOMContentLoaded', () => {
           </div>
           <div class="file-actions">
             ${/\.zip$/i.test(file.name) && !isFolder ? '<button class="action-btn extract-btn">Extract</button>' : ''}
-            ${isMedia(file.name) && !isFolder ? '<button class="action-btn preview-btn">View</button>' : ''}
-            <button class="action-btn download-btn">Download</button>
+            ${isPreviewable ? '<button class="action-btn preview-btn">View</button>' : ''}
+            ${isFolder ? `<button class="action-btn browse-btn" data-id="${escapeHTML(file.id)}" data-name="${escapeHTML(displayName)}">Browse</button>` : ''}
+            <button class="action-btn download-btn"${folderAttrs}>Download</button>
             ${isLocalHost ? '<button class="action-btn delete-btn">Del</button>' : ''}
           </div>
         </div>
@@ -575,19 +1436,40 @@ document.addEventListener('DOMContentLoaded', () => {
 
       const previewBtn = fileCard.querySelector('.preview-btn');
       if (previewBtn) {
-        previewBtn.addEventListener('click', () => showPreviewModal(file.id, file.name));
+        previewBtn.addEventListener('click', () => showPreviewModal(file.id, file.name, file.size));
+      }
+
+      const browseBtn = fileCard.querySelector('.browse-btn');
+      if (browseBtn) {
+        browseBtn.addEventListener('click', () => showFolderBrowseModal(file.id, displayName));
       }
 
       const downloadBtn = fileCard.querySelector('.download-btn');
-      downloadBtn.addEventListener('click', () => {
+      downloadBtn.addEventListener('click', async () => {
         if (isFolder) {
+          if (downloadBtn.disabled) return;
+          const originalText = downloadBtn.textContent;
           downloadBtn.disabled = true;
           downloadBtn.textContent = 'Preparing...';
-          triggerBackgroundDownload(`/api/extract/${encodeURIComponent(file.id)}`);
-          setTimeout(() => {
+
+          try {
+            const prepareUrl = `/api/extract/${encodeURIComponent(file.id)}?prepare=1`;
+            const res = await fetch(prepareUrl, { cache: 'no-store' });
+            if (!res.ok) {
+              const errData = typeof res?.json === 'function' ? await res.json().catch(() => ({})) : {};
+              throw new Error(errData?.error || `Failed to prepare folder download (${res.status})`);
+            }
+
+            const prepData = typeof res?.json === 'function' ? await res.json().catch(() => ({})) : {};
+            const zipName = prepData?.fileName || `${displayName}.zip`;
+            triggerBackgroundDownload('/api/extract/' + encodeURIComponent(file.id) + '?stream=1', zipName);
+          } catch (err) {
+            console.error(err);
+            showMessage(err.message || 'Failed to prepare folder download.', 'error');
+          } finally {
             downloadBtn.disabled = false;
-            downloadBtn.textContent = 'Download';
-          }, 30000);
+            downloadBtn.textContent = originalText;
+          }
           return;
         }
 
@@ -601,11 +1483,10 @@ document.addEventListener('DOMContentLoaded', () => {
           if (!confirm(`Delete ${targetLabel} ${file.name} permanently?`)) return;
 
           try {
-            await fetchAdminJson(
-              `/api/files/${encodeURIComponent(file.id)}`,
-              { method: 'DELETE' },
-              `Enter the admin access token to delete this ${targetLabel}.`
-            );
+            await fetchJson(`/api/files/${encodeURIComponent(file.id)}`, { method: 'DELETE' });
+            filesList = filesList.filter(item => item.id !== file.id);
+            syncKnownUploadedFileSizes();
+            queueRender();
           } catch (error) {
             showMessage(error.message || `Could not delete ${targetLabel}`, 'error');
           }
@@ -683,11 +1564,13 @@ document.addEventListener('DOMContentLoaded', () => {
     return Array.isArray(result.items) ? result.items : [];
   }
 
-  async function sendChunk(file, fileId, uploadConfig, chunkIndex, abortSignal, onRetry, onProgress) {
+  async function sendChunk(file, fileId, uploadConfig, chunkIndex, abortSignal, onRetry, onProgress, precomputedChunkHash = null) {
     const start = chunkIndex * CHUNK_SIZE;
     const end = Math.min(start + CHUNK_SIZE, file.size);
     const chunkBlob = file.slice(start, end);
-    const chunkHash = await hashChunkBlob(chunkBlob);
+    const chunkHash = (typeof precomputedChunkHash === 'string' && /^[a-f0-9]{64}$/i.test(precomputedChunkHash))
+      ? precomputedChunkHash.toLowerCase()
+      : (await hashChunkBlob(chunkBlob)).toLowerCase();
     let backoff = 1500;
 
     while (!abortSignal.aborted) {
@@ -781,7 +1664,7 @@ document.addEventListener('DOMContentLoaded', () => {
     let backoff = 1500;
     while (!abortSignal.aborted) {
       await waitUntilOnline(abortSignal);
-      const timeout = withTimeout(abortSignal, REQUEST_TIMEOUT_MS * 2);
+      const timeout = withTimeout(abortSignal, Math.max(REQUEST_TIMEOUT_MS * 2, 10 * 60 * 1000));
 
       try {
         const result = await fetchJson('/api/upload/merge', {
@@ -795,7 +1678,7 @@ document.addEventListener('DOMContentLoaded', () => {
       } catch (error) {
         timeout.cleanup();
         if (abortSignal.aborted) throw error;
-        if (/Invalid|Chunks not found|Missing chunk|Duplicate source not found|Upload session|Merged file size mismatch|Could not verify uploaded file/i.test(error.message)) {
+        if (/Invalid|Chunks not found|Missing chunk|Duplicate source not found|Fingerprint verification failed|Upload session|Merged file size mismatch|Could not verify uploaded file/i.test(error.message)) {
           throw error;
         }
         await delay(backoff, abortSignal);
@@ -807,118 +1690,302 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   async function uploadSingleFile(file) {
-    const card = createProgressCard(file.name, file.size);
-    const abortController = new AbortController();
-    let fileId = '';
-    const uploadConfig = buildUploadConfig(file);
+    const syncUploadKey = `file:${getDeviceId()}\0${file.name}\0${file.size}\0${file.lastModified}`;
+    if (activeUploadIds.has(syncUploadKey)) {
+      showMessage(`File "${file.name}" is already being uploaded.`, 'info');
+      return;
+    }
+    activeUploadIds.add(syncUploadKey);
 
-    let uploadedBytes = 0;
-    const setStatus = (text, type) => {
-      card.timeEl.textContent = text;
-      card.timeEl.style.color = type === 'error' ? 'var(--error)' : type === 'warning' ? '#ffca28' : '#4fc3f7';
-    };
-
-    card.cancelBtn.addEventListener('click', async () => {
-      abortController.abort();
-      setStatus('Cancelled', 'warning');
-      if (fileId) {
-        await fetch(`/api/upload/cancel/${fileId}`, { method: 'DELETE' }).catch(() => { });
-      }
-      setTimeout(() => card.root.remove(), 2000);
-    });
+    let fileId = null;
+    let card = null;
+    let cancelPromise = null;
+    let uploadFinished = false;
 
     try {
-      setStatus('Checking resume...', 'info');
       fileId = await createUploadId(file, file.name);
-      let status = await getUploadStatus(fileId, uploadConfig);
-      if (status.resetRequired) {
-        setStatus('Resetting old upload state...', 'warning');
-        await fetch(`/api/upload/cancel/${fileId}`, { method: 'DELETE' }).catch(() => { });
-        status = { uploadedChunks: [], merged: false, resetRequired: false };
+      if (activeUploadIds.has(fileId)) {
+        showMessage(`File "${file.name}" is already being uploaded.`, 'info');
+        return;
       }
+      activeUploadIds.add(fileId);
 
-      if (status.merged) {
+      card = createProgressCard(file.name, file.size);
+      const abortController = new AbortController();
+      const uploadConfig = buildUploadConfig(file);
+
+      let uploadedBytes = 0;
+      const setStatus = (text, type) => {
+        card.timeEl.textContent = text;
+        card.timeEl.style.color = type === 'error' ? 'var(--error)' : type === 'warning' ? '#ffca28' : '#4fc3f7';
+      };
+
+      card.cancelBtn.addEventListener('click', () => {
+        if (cancelPromise || card.cancelBtn.disabled) return;
+        card.cancelBtn.disabled = true;
+        if (uploadFinished) {
+          card.root.remove();
+          return;
+        }
+        abortController.abort();
+        setStatus('Cancelled', 'warning');
+        cancelPromise = (async () => {
+          if (fileId) {
+            await fetch(`/api/upload/cancel/${fileId}`, { method: 'DELETE' }).catch(() => { });
+          }
+          setTimeout(() => card.root.remove(), 2000);
+        })();
+      });
+
+      try {
+        setStatus('Checking resume...', 'info');
+        let status = await getUploadStatus(fileId, {
+          ...uploadConfig,
+          fileName: file.name
+        });
+        if (status.resetRequired) {
+          setStatus('Resetting old upload state...', 'warning');
+          await fetch(`/api/upload/cancel/${fileId}`, { method: 'DELETE' }).catch(() => { });
+          status = { uploadedChunks: [], merged: false, resetRequired: false };
+        }
+
+        if (status.merged) {
+          knownUploadedFileSizes.add(file.size);
+          card.cancelBtn.disabled = true;
+          setStatus('Uploaded!', 'info');
+          card.progressBar.style.width = '100%';
+          setTimeout(() => card.root.remove(), 1500);
+          return;
+        }
+
+        const totalChunks = uploadConfig.totalChunks;
+        const uploadedChunkSet = new Set(status.uploadedChunks || []);
+        uploadedBytes = Array.from(uploadedChunkSet).reduce((sum, index) => sum + chunkByteSize(file.size, index), 0);
+        updateProgressUi(card.progressBar, card.timeEl, uploadedBytes, file.size);
+
+        const missingChunks = [];
+        for (let index = 0; index < totalChunks; index++) {
+          if (!uploadedChunkSet.has(index)) missingChunks.push(index);
+        }
+
+        const isResuming = uploadedChunkSet.size > 0;
+        let fileHash = null;
+        let chunkHashes = null;
+
+        if (!isResuming) {
+          const hasSameSizeCandidate = file.size === 0
+            || knownUploadedFileSizes.has(file.size)
+            || (Array.isArray(filesList) && filesList.some(f => !f.isDirectory && f.type !== 'folder' && Number(f.size) === file.size));
+
+          if (hasSameSizeCandidate) {
+            setStatus('Hashing chunks...', 'info');
+            const computed = await computeFileUp2kHashes(
+              file,
+              abortController.signal,
+              (doneChunks, total) => {
+                if (total > 1) {
+                  setStatus(`Hashing chunks (${doneChunks}/${total})...`, 'info');
+                }
+              }
+            );
+            fileHash = computed.fileHash;
+            chunkHashes = computed.chunkHashes;
+
+            if (file.size > 0) {
+              setStatus('Checking duplicate...', 'info');
+              let checkData = null;
+              try {
+                const checkRes = await fetch('/api/upload/check', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    hash: fileHash,
+                    size: file.size,
+                    chunkHashes,
+                    chunkSize: CHUNK_SIZE
+                  }),
+                  signal: abortController.signal
+                });
+                if (checkRes.ok) {
+                  checkData = await checkRes.json().catch(() => null);
+                }
+              } catch (err) {
+                if (abortController.signal.aborted) throw err;
+                checkData = null;
+              }
+
+              const dedupSourceId = checkData?.fileId || checkData?.sourceId;
+              if (checkData?.exists && dedupSourceId) {
+                setStatus('Linking existing file...', 'info');
+                let linkedDuplicate = false;
+                let dedupPayload = null;
+                try {
+                  const mergeRes = await fetch('/api/upload/merge', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      fileId,
+                      fileName: file.name,
+                      totalChunks,
+                      dedupSourceId,
+                      expectedFileHash: fileHash,
+                      fingerprint: fileHash,
+                      fileHash,
+                      chunkHashes,
+                      chunkSize: CHUNK_SIZE,
+                      totalSize: file.size
+                    }),
+                    signal: abortController.signal
+                  });
+                  if (mergeRes.ok) {
+                    linkedDuplicate = true;
+                    dedupPayload = await mergeRes.json().catch(() => null);
+                  } else {
+                    console.warn(`Dedup merge fallback for ${file.name} (status ${mergeRes.status}); proceeding with chunk upload.`);
+                  }
+                } catch (dedupError) {
+                  if (abortController.signal.aborted) throw dedupError;
+                  console.warn(`Dedup merge fallback for ${file.name}:`, dedupError);
+                }
+
+                if (linkedDuplicate) {
+                  knownUploadedFileSizes.add(file.size);
+                  if (dedupPayload?.file?.id) {
+                    upsertFile(dedupPayload.file);
+                    queueRender();
+                  }
+                  card.cancelBtn.disabled = true;
+                  setStatus('Uploaded!', 'info');
+                  card.progressBar.style.width = '100%';
+                  setTimeout(() => card.root.remove(), 1500);
+                  return;
+                }
+              }
+            }
+          } else {
+            chunkHashes = new Array(totalChunks);
+          }
+        }
+
+        if (missingChunks.length > 0) {
+          setStatus('Uploading...', 'info');
+        }
+
+        const activeChunkProgress = new Map();
+
+        await runPool(missingChunks, FILE_CHUNK_CONCURRENCY, async chunkIndex => {
+          let precomputedHash = chunkHashes?.[chunkIndex] ?? (file.size === 0 ? fileHash : null);
+          if (!precomputedHash) {
+            const start = chunkIndex * CHUNK_SIZE;
+            const end = Math.min(start + CHUNK_SIZE, file.size);
+            const chunkBlob = file.slice(start, end);
+            precomputedHash = (await hashChunkBlob(chunkBlob)).toLowerCase();
+            if (abortController.signal.aborted) {
+              throw new DOMException('Aborted', 'AbortError');
+            }
+            if (Array.isArray(chunkHashes)) {
+              chunkHashes[chunkIndex] = precomputedHash;
+            }
+          }
+
+          const bytes = await sendChunk(
+            file,
+            fileId,
+            uploadConfig,
+            chunkIndex,
+            abortController.signal,
+            null,
+            (loadedBytes) => {
+              activeChunkProgress.set(chunkIndex, loadedBytes);
+              let activeSum = 0;
+              activeChunkProgress.forEach((val) => { activeSum += val; });
+              updateProgressUi(card.progressBar, card.timeEl, Math.min(uploadedBytes + activeSum, file.size), file.size);
+            },
+            precomputedHash
+          );
+          activeChunkProgress.delete(chunkIndex);
+          uploadedBytes += bytes;
+          updateProgressUi(card.progressBar, card.timeEl, uploadedBytes, file.size);
+        });
+
+        if (!isResuming && !fileHash && Array.isArray(chunkHashes)) {
+          fileHash = await deriveUp2kFileHash(chunkHashes, file.size);
+        }
+
+        setStatus('Merging...', 'info');
+        const mergeResult = await mergeUpload({
+          fileId,
+          fileName: file.name,
+          totalChunks,
+          totalSize: file.size,
+          chunkSize: CHUNK_SIZE,
+          ...(Array.isArray(chunkHashes) && chunkHashes.length === totalChunks ? { chunkHashes } : {}),
+          ...(fileHash ? {
+            expectedFileHash: fileHash,
+            fingerprint: fileHash,
+            fileHash
+          } : {})
+        }, abortController.signal);
+        knownUploadedFileSizes.add(file.size);
+        if (mergeResult?.file?.id) {
+          upsertFile(mergeResult.file);
+          queueRender();
+        }
+
+        card.cancelBtn.disabled = true;
         setStatus('Uploaded!', 'info');
         card.progressBar.style.width = '100%';
         setTimeout(() => card.root.remove(), 1500);
-        return;
+      } catch (error) {
+        if (abortController.signal.aborted) return;
+        console.error(error);
+        setStatus(error.message || 'Upload failed', 'error');
+        showMessage(error.message || `Upload failed for ${file.name}`, 'error');
       }
-
-      const uploadedChunkSet = new Set(status.uploadedChunks || []);
-      uploadedBytes = Array.from(uploadedChunkSet).reduce((sum, index) => sum + chunkByteSize(file.size, index), 0);
-      updateProgressUi(card.progressBar, card.timeEl, uploadedBytes, file.size);
-
-      const missingChunks = [];
-      for (let index = 0; index < uploadConfig.totalChunks; index++) {
-        if (!uploadedChunkSet.has(index)) missingChunks.push(index);
+    } finally {
+      uploadFinished = true;
+      if (cancelPromise) {
+        await cancelPromise.catch(() => { });
       }
-
-      if (missingChunks.length > 0) {
-        setStatus('Hashing first chunk...', 'info');
+      activeUploadIds.delete(syncUploadKey);
+      if (fileId) {
+        activeUploadIds.delete(fileId);
       }
-
-      const activeChunkProgress = new Map();
-
-      await runPool(missingChunks, FILE_CHUNK_CONCURRENCY, async chunkIndex => {
-        const bytes = await sendChunk(file, fileId, uploadConfig, chunkIndex, abortController.signal, null, (loadedBytes) => {
-          activeChunkProgress.set(chunkIndex, loadedBytes);
-          let activeSum = 0;
-          activeChunkProgress.forEach((val) => { activeSum += val; });
-          updateProgressUi(card.progressBar, card.timeEl, Math.min(uploadedBytes + activeSum, file.size), file.size);
-        });
-        activeChunkProgress.delete(chunkIndex);
-        uploadedBytes += bytes;
-        updateProgressUi(card.progressBar, card.timeEl, uploadedBytes, file.size);
-      });
-
-      setStatus('Merging...', 'info');
-      await mergeUpload({
-        fileId,
-        fileName: file.name,
-        totalChunks: uploadConfig.totalChunks
-      }, abortController.signal);
-
-      setStatus('Uploaded!', 'info');
-      card.progressBar.style.width = '100%';
-      setTimeout(() => card.root.remove(), 1500);
-    } catch (error) {
-      if (abortController.signal.aborted) return;
-      console.error(error);
-      setStatus(error.message || 'Upload failed', 'error');
-      showMessage(error.message || `Upload failed for ${file.name}`, 'error');
     }
   }
 
   async function uploadFolder(entries, rootName) {
     if (!entries.length) return;
 
-    const totalSize = entries.reduce((sum, entry) => sum + entry.file.size, 0);
-    const card = createProgressCard(rootName, totalSize, FOLDER_ICON_SVG);
-    const abortController = new AbortController();
-    let folderSessionId = '';
-    let uploadedBytes = 0;
+    const deviceId = getDeviceId();
+    const manifest = entries
+      .map(entry => `${entry.relativePath}\0${entry.file.size}\0${entry.file.lastModified}`)
+      .sort()
+      .join('\u0001');
+    const syncFolderKey = `folder:${deviceId}\0${rootName}\0${manifest}`;
+    const syncEntryKeys = entries.map(entry => `file:${deviceId}\0${entry.relativePath}\0${entry.file.size}\0${entry.file.lastModified}`);
 
-    const setStatus = (text, type) => {
-      card.timeEl.textContent = text;
-      card.timeEl.style.color = type === 'error' ? 'var(--error)' : type === 'warning' ? '#ffca28' : '#4fc3f7';
-    };
+    if (activeUploadIds.has(syncFolderKey) || syncEntryKeys.some(key => activeUploadIds.has(key))) {
+      showMessage(`Folder "${rootName}" is already being uploaded.`, 'info');
+      return;
+    }
 
-    card.cancelBtn.addEventListener('click', async () => {
-      abortController.abort();
-      setStatus('Cancelled', 'warning');
-      if (folderSessionId) {
-        await fetch(`/api/upload/folder/${folderSessionId}`, { method: 'DELETE' }).catch(() => { });
-      }
-      await Promise.all(entries
-        .filter(entry => entry.fileId)
-        .map(entry => fetch(`/api/upload/cancel/${entry.fileId}`, { method: 'DELETE' }).catch(() => { })));
-      setTimeout(() => card.root.remove(), 2000);
-    });
+    activeUploadIds.add(syncFolderKey);
+    syncEntryKeys.forEach(key => activeUploadIds.add(key));
+
+    let folderSessionId = null;
+    let preparedEntries = [];
+    let cancelPromise = null;
+    let uploadFinished = false;
 
     try {
-      setStatus('Checking resume...', 'info');
       folderSessionId = await createFolderSessionId(entries, rootName);
-      const preparedEntries = await Promise.all(entries.map(async entry => {
+      if (activeUploadIds.has(folderSessionId)) {
+        showMessage(`Folder "${rootName}" is already being uploaded.`, 'info');
+        return;
+      }
+
+      preparedEntries = await Promise.all(entries.map(async entry => {
         const uploadConfig = buildUploadConfig(entry.file);
         const fileId = await createUploadId(entry.file, entry.relativePath);
         entry.fileId = fileId;
@@ -929,114 +1996,308 @@ document.addEventListener('DOMContentLoaded', () => {
         };
       }));
 
-      for (let offset = 0; offset < preparedEntries.length; offset += STATUS_BATCH_SIZE) {
-        const batch = preparedEntries.slice(offset, offset + STATUS_BATCH_SIZE);
-        const statuses = await getUploadStatuses(batch.map(task => ({
-          fileId: task.fileId,
-          folderSessionId,
-          fileName: task.relativePath,
-          totalChunks: task.uploadConfig.totalChunks,
-          totalSize: task.uploadConfig.totalSize,
-          chunkSize: task.uploadConfig.chunkSize
-        })));
+      if (activeUploadIds.has(folderSessionId) || preparedEntries.some(item => activeUploadIds.has(item.fileId))) {
+        showMessage(`Folder "${rootName}" is already being uploaded.`, 'info');
+        return;
+      }
 
-        const statusMap = new Map(statuses.map(status => [status.fileId, status]));
-        await runPool(batch, PREPARE_CONCURRENCY, async task => {
-          let status = statusMap.get(task.fileId) || {
-            uploadedChunks: [],
-            merged: false,
-            resetRequired: false
-          };
+      activeUploadIds.add(folderSessionId);
+      preparedEntries.forEach(item => activeUploadIds.add(item.fileId));
 
-          if (status.resetRequired) {
-            await fetch(`/api/upload/cancel/${task.fileId}`, { method: 'DELETE' }).catch(() => { });
-            status = {
+      const totalSize = entries.reduce((sum, entry) => sum + entry.file.size, 0);
+      const card = createProgressCard(rootName, totalSize, FOLDER_ICON_SVG);
+      const abortController = new AbortController();
+      let uploadedBytes = 0;
+
+      const setStatus = (text, type) => {
+        card.timeEl.textContent = text;
+        card.timeEl.style.color = type === 'error' ? 'var(--error)' : type === 'warning' ? '#ffca28' : '#4fc3f7';
+      };
+
+      card.cancelBtn.addEventListener('click', () => {
+        if (cancelPromise || card.cancelBtn.disabled) return;
+        card.cancelBtn.disabled = true;
+        if (uploadFinished) {
+          card.root.remove();
+          return;
+        }
+        abortController.abort();
+        setStatus('Cancelled', 'warning');
+        cancelPromise = (async () => {
+          if (folderSessionId) {
+            await fetch(`/api/upload/folder/${folderSessionId}`, { method: 'DELETE' }).catch(() => { });
+          }
+          await Promise.all(preparedEntries
+            .filter(entry => entry.fileId)
+            .map(entry => fetch(`/api/upload/cancel/${entry.fileId}`, { method: 'DELETE' }).catch(() => { })));
+          setTimeout(() => card.root.remove(), 2000);
+        })();
+      });
+
+      try {
+        setStatus('Checking resume...', 'info');
+
+        for (let offset = 0; offset < preparedEntries.length; offset += STATUS_BATCH_SIZE) {
+          const batch = preparedEntries.slice(offset, offset + STATUS_BATCH_SIZE);
+          const statuses = await getUploadStatuses(batch.map(task => ({
+            fileId: task.fileId,
+            folderSessionId,
+            fileName: task.relativePath,
+            totalChunks: task.uploadConfig.totalChunks,
+            totalSize: task.uploadConfig.totalSize,
+            chunkSize: task.uploadConfig.chunkSize
+          })));
+
+          const statusMap = new Map(statuses.map(status => [status.fileId, status]));
+          await runPool(batch, PREPARE_CONCURRENCY, async task => {
+            let status = statusMap.get(task.fileId) || {
               uploadedChunks: [],
               merged: false,
               resetRequired: false
             };
-          }
 
-          task.totalChunks = task.uploadConfig.totalChunks;
-          task.uploadedChunkSet = new Set(status.uploadedChunks || []);
-          task.merged = Boolean(status.merged);
+            if (status.resetRequired) {
+              await fetch(`/api/upload/cancel/${task.fileId}`, { method: 'DELETE' }).catch(() => { });
+              status = {
+                uploadedChunks: [],
+                merged: false,
+                resetRequired: false
+              };
+            }
 
+            task.totalChunks = task.uploadConfig.totalChunks;
+            task.uploadedChunks = Array.isArray(status.uploadedChunks) ? status.uploadedChunks : [];
+            task.uploadedChunkSet = new Set(task.uploadedChunks);
+            task.merged = Boolean(status.merged);
+
+            if (task.merged) {
+              uploadedBytes += task.file.size;
+              return;
+            }
+
+            uploadedBytes += Array.from(task.uploadedChunkSet)
+              .reduce((sum, index) => sum + chunkByteSize(task.file.size, index), 0);
+          });
+        }
+
+        updateProgressUi(card.progressBar, card.timeEl, uploadedBytes, totalSize);
+
+        const unmergedTasks = preparedEntries.filter(task => !task.merged);
+        const seenSizesInBatch = new Set();
+        for (const task of preparedEntries) {
           if (task.merged) {
-            uploadedBytes += task.file.size;
-            return;
-          }
-
-          uploadedBytes += Array.from(task.uploadedChunkSet)
-            .reduce((sum, index) => sum + chunkByteSize(task.file.size, index), 0);
-        });
-      }
-
-      updateProgressUi(card.progressBar, card.timeEl, uploadedBytes, totalSize);
-
-      const chunkQueue = [];
-      for (const task of preparedEntries) {
-        if (task.merged) continue;
-        for (let index = 0; index < task.totalChunks; index++) {
-          if (!task.uploadedChunkSet.has(index)) {
-            chunkQueue.push({ task, chunkIndex: index });
+            seenSizesInBatch.add(task.file.size);
           }
         }
-      }
+        const precheckTasks = [];
 
-      if (chunkQueue.length > 0) {
-        setStatus('Hashing first chunk...', 'info');
-      }
-
-      const activeChunkProgress = new Map();
-
-      await runPool(chunkQueue, FOLDER_CHUNK_CONCURRENCY, async item => {
-        const bytes = await sendChunk(
-          item.task.file,
-          item.task.fileId,
-          item.task.uploadConfig,
-          item.chunkIndex,
-          abortController.signal,
-          null,
-          (loadedBytes) => {
-            activeChunkProgress.set(item.task.fileId + '_' + item.chunkIndex, loadedBytes);
-            let activeSum = 0;
-            activeChunkProgress.forEach((val) => { activeSum += val; });
-            updateProgressUi(card.progressBar, card.timeEl, Math.min(uploadedBytes + activeSum, totalSize), totalSize);
+        for (const task of unmergedTasks) {
+          if (task.uploadedChunks.length > 0) {
+            task.fileHash = null;
+            task.chunkHashes = null;
+            seenSizesInBatch.add(task.file.size);
+            continue;
           }
-        );
-        activeChunkProgress.delete(item.task.fileId + '_' + item.chunkIndex);
-        uploadedBytes += bytes;
-        updateProgressUi(card.progressBar, card.timeEl, uploadedBytes, totalSize);
-      });
 
-      setStatus('Merging...', 'info');
+          const hasSameSizeCandidate = task.file.size === 0
+            || seenSizesInBatch.has(task.file.size)
+            || knownUploadedFileSizes.has(task.file.size)
+            || (Array.isArray(filesList) && filesList.some(f => !f.isDirectory && f.type !== 'folder' && Number(f.size) === task.file.size));
+          seenSizesInBatch.add(task.file.size);
 
-      const mergeTasks = preparedEntries.filter(task => !task.merged);
-      await runPool(mergeTasks, FOLDER_MERGE_CONCURRENCY, async task => {
-        await mergeUpload({
-          fileId: task.fileId,
-          fileName: task.relativePath,
-          folderSessionId,
-          totalChunks: task.totalChunks
-        }, abortController.signal);
-      });
+          if (hasSameSizeCandidate) {
+            precheckTasks.push(task);
+          } else {
+            task.fileHash = null;
+            task.chunkHashes = new Array(task.totalChunks);
+          }
+        }
 
-      setStatus('Finalizing folder...', 'info');
-      await fetchJson('/api/upload/folder/finalize', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ folderSessionId, folderName: rootName }),
-        signal: abortController.signal
-      });
+        if (precheckTasks.length > 0) {
+          setStatus('Checking duplicates...', 'info');
+          await runPool(precheckTasks, PREPARE_CONCURRENCY, async task => {
+            const { fileHash, chunkHashes } = await computeFileUp2kHashes(task.file, abortController.signal);
+            task.fileHash = fileHash;
+            task.chunkHashes = chunkHashes;
 
-      card.progressBar.style.width = '100%';
-      setStatus('Uploaded!', 'info');
-      setTimeout(() => card.root.remove(), 1500);
-    } catch (error) {
-      if (abortController.signal.aborted) return;
-      console.error(error);
-      setStatus(error.message || 'Folder upload failed', 'error');
-      showMessage(error.message || `Upload failed for ${rootName}`, 'error');
+            if (task.file.size > 0) {
+              let checkData = null;
+              try {
+                const checkRes = await fetch('/api/upload/check', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    hash: fileHash,
+                    size: task.file.size,
+                    chunkHashes,
+                    chunkSize: CHUNK_SIZE
+                  }),
+                  signal: abortController.signal
+                });
+                if (checkRes.ok) {
+                  checkData = await checkRes.json().catch(() => null);
+                }
+              } catch (err) {
+                if (abortController.signal.aborted) throw err;
+                checkData = null;
+              }
+
+              const dedupSourceId = checkData?.fileId || checkData?.sourceId;
+              if (checkData?.exists && dedupSourceId) {
+                let linkedDuplicate = false;
+                try {
+                  const mergeRes = await fetch('/api/upload/merge', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      fileId: task.fileId,
+                      fileName: task.relativePath,
+                      folderSessionId,
+                      totalChunks: task.totalChunks,
+                      dedupSourceId,
+                      expectedFileHash: fileHash,
+                      fingerprint: fileHash,
+                      fileHash,
+                      chunkHashes,
+                      chunkSize: CHUNK_SIZE,
+                      totalSize: task.file.size
+                    }),
+                    signal: abortController.signal
+                  });
+                  if (mergeRes.ok) {
+                    linkedDuplicate = true;
+                  } else {
+                    console.warn(`Folder dedup merge fallback for ${task.relativePath} (status ${mergeRes.status}); proceeding with chunk upload.`);
+                  }
+                } catch (dedupError) {
+                  if (abortController.signal.aborted) throw dedupError;
+                  console.warn(`Folder dedup merge fallback for ${task.relativePath}:`, dedupError);
+                }
+
+                if (linkedDuplicate) {
+                  const previouslyCounted = Array.from(task.uploadedChunkSet)
+                    .reduce((sum, index) => sum + chunkByteSize(task.file.size, index), 0);
+                  task.merged = true;
+                  uploadedBytes += Math.max(0, task.file.size - previouslyCounted);
+                  updateProgressUi(card.progressBar, card.timeEl, uploadedBytes, totalSize);
+                }
+              }
+            }
+          });
+        }
+
+        const chunkQueue = [];
+        for (const task of preparedEntries) {
+          if (task.merged) continue;
+          for (let index = 0; index < task.totalChunks; index++) {
+            if (!task.uploadedChunkSet.has(index)) {
+              chunkQueue.push({ task, chunkIndex: index });
+            }
+          }
+        }
+
+        if (chunkQueue.length > 0) {
+          setStatus('Uploading...', 'info');
+        }
+
+        const activeChunkProgress = new Map();
+
+        await runPool(chunkQueue, FOLDER_CHUNK_CONCURRENCY, async item => {
+          let precomputedHash = item.task.chunkHashes?.[item.chunkIndex] ?? (item.task.file.size === 0 ? item.task.fileHash : null);
+          if (!precomputedHash) {
+            const start = item.chunkIndex * CHUNK_SIZE;
+            const end = Math.min(start + CHUNK_SIZE, item.task.file.size);
+            const chunkBlob = item.task.file.slice(start, end);
+            precomputedHash = (await hashChunkBlob(chunkBlob)).toLowerCase();
+            if (abortController.signal.aborted) {
+              throw new DOMException('Aborted', 'AbortError');
+            }
+            if (Array.isArray(item.task.chunkHashes)) {
+              item.task.chunkHashes[item.chunkIndex] = precomputedHash;
+            }
+          }
+
+          const bytes = await sendChunk(
+            item.task.file,
+            item.task.fileId,
+            item.task.uploadConfig,
+            item.chunkIndex,
+            abortController.signal,
+            null,
+            (loadedBytes) => {
+              activeChunkProgress.set(item.task.fileId + '_' + item.chunkIndex, loadedBytes);
+              let activeSum = 0;
+              activeChunkProgress.forEach((val) => { activeSum += val; });
+              updateProgressUi(card.progressBar, card.timeEl, Math.min(uploadedBytes + activeSum, totalSize), totalSize);
+            },
+            precomputedHash
+          );
+          activeChunkProgress.delete(item.task.fileId + '_' + item.chunkIndex);
+          uploadedBytes += bytes;
+          updateProgressUi(card.progressBar, card.timeEl, uploadedBytes, totalSize);
+        });
+
+        const mergeTasks = preparedEntries.filter(task => !task.merged);
+        let mergedCount = 0;
+        setStatus(mergeTasks.length > 0 ? `Merging (0/${mergeTasks.length})...` : 'Merging...', 'info');
+
+        await runPool(mergeTasks, FOLDER_MERGE_CONCURRENCY, async task => {
+          if (task.uploadedChunks.length === 0 && !task.fileHash && Array.isArray(task.chunkHashes)) {
+            task.fileHash = await deriveUp2kFileHash(task.chunkHashes, task.file.size);
+          }
+
+          await mergeUpload({
+            fileId: task.fileId,
+            fileName: task.relativePath,
+            folderSessionId,
+            totalChunks: task.totalChunks,
+            totalSize: task.file.size,
+            chunkSize: CHUNK_SIZE,
+            ...(Array.isArray(task.chunkHashes) && task.chunkHashes.length === task.totalChunks ? { chunkHashes: task.chunkHashes } : {}),
+            ...(task.fileHash ? {
+              expectedFileHash: task.fileHash,
+              fingerprint: task.fileHash,
+              fileHash: task.fileHash
+            } : {})
+          }, abortController.signal);
+          mergedCount++;
+          setStatus(`Merging (${mergedCount}/${mergeTasks.length})...`, 'info');
+        });
+
+        setStatus('Finalizing folder...', 'info');
+        const finalizeResult = await fetchJson('/api/upload/folder/finalize', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ folderSessionId, folderName: rootName }),
+          signal: abortController.signal
+        });
+        const finalizedFolder = finalizeResult?.file || finalizeResult?.folder;
+        if (finalizedFolder?.id) {
+          upsertFile(finalizedFolder);
+          queueRender();
+        }
+
+        card.cancelBtn.disabled = true;
+        card.progressBar.style.width = '100%';
+        setStatus('Uploaded!', 'info');
+        setTimeout(() => card.root.remove(), 1500);
+      } catch (error) {
+        if (abortController.signal.aborted) return;
+        console.error(error);
+        setStatus(error.message || 'Folder upload failed', 'error');
+        showMessage(error.message || `Upload failed for ${rootName}`, 'error');
+      }
+    } finally {
+      uploadFinished = true;
+      if (cancelPromise) {
+        await cancelPromise.catch(() => { });
+      }
+      activeUploadIds.delete(syncFolderKey);
+      syncEntryKeys.forEach(key => activeUploadIds.delete(key));
+      if (folderSessionId) {
+        activeUploadIds.delete(folderSessionId);
+      }
+      preparedEntries.forEach(item => activeUploadIds.delete(item.fileId));
     }
   }
 
@@ -1045,7 +2306,10 @@ document.addEventListener('DOMContentLoaded', () => {
       const currentPath = parentPath ? `${parentPath}${entry.name}` : entry.name;
 
       if (entry.isFile) {
-        entry.file(file => resolve([{ relativePath: currentPath, file }]));
+        entry.file(
+          file => resolve([{ relativePath: currentPath, file }]),
+          () => resolve([])
+        );
         return;
       }
 
@@ -1070,7 +2334,7 @@ document.addEventListener('DOMContentLoaded', () => {
           )));
           nested.forEach(group => results.push(...group));
           readBatch();
-        });
+        }, () => resolve(results));
       };
 
       readBatch();
@@ -1085,7 +2349,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
   async function handleFolderSelection(fileList) {
     const files = Array.from(fileList || []);
-    if (!files.length) return;
+    if (!files.length) {
+      showMessage('Selected folder is empty or contains no readable files.', 'error');
+      return;
+    }
 
     const folderMap = new Map();
     files.forEach(file => {
@@ -1099,17 +2366,21 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  document.querySelector('.close-modal').addEventListener('click', () => {
-    modal.style.display = 'none';
-    modalContent.innerHTML = '';
-  });
+  if (hostDirectoryInput) {
+    hostDirectoryInput.addEventListener('input', () => {
+      hostInputEditedByUser = true;
+      syncActiveRecentPathChip();
+    });
 
-  modal.addEventListener('click', event => {
-    if (event.target === modal) {
-      modal.style.display = 'none';
-      modalContent.innerHTML = '';
-    }
-  });
+    hostDirectoryInput.addEventListener('keydown', event => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        if (setStorageBtn && !setStorageBtn.disabled) {
+          setStorageBtn.click();
+        }
+      }
+    });
+  }
 
   setStorageBtn.addEventListener('click', async () => {
     const targetPath = hostDirectoryInput.value.trim();
@@ -1118,30 +2389,66 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
 
+    setStorageBtn.disabled = true;
     try {
-      await fetchAdminJson('/api/set-storage', {
+      const data = await fetchJson('/api/set-storage', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json'
         },
         body: JSON.stringify({ path: targetPath })
       });
+      const savedPath = (typeof data?.storagePath === 'string' && data.storagePath.trim())
+        ? data.storagePath.trim()
+        : targetPath;
+      const savedKey = normalizeStoragePathForCompare(savedPath);
+      if (savedKey) {
+        removedRecentStoragePathKeys.delete(savedKey);
+      }
+      lastClientSavedPath = savedPath;
+      const serverRecent = Array.isArray(data?.recentStoragePaths) ? data.recentStoragePaths : [];
+      recentStoragePaths = persistRecentStoragePaths([savedPath, ...serverRecent, ...recentStoragePaths]);
+      hostDirectoryInput.value = savedPath;
       showMessage('Storage location configured.');
       await fetchStatus();
     } catch (error) {
       showMessage(error.message || 'Could not configure storage', 'error');
+    } finally {
+      setStorageBtn.disabled = false;
     }
   });
 
+  if (stopKeepFilesBtn) {
+    stopKeepFilesBtn.addEventListener('click', async () => {
+      if (!confirm('Stop the server and keep all files in storage?')) return;
+
+      try {
+        await fetchJson('/api/shutdown', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ deleteData: false })
+        });
+        stopKeepFilesBtn.disabled = true;
+        if (shutdownBtn) shutdownBtn.disabled = true;
+        showMessage('Server stopped. Your files have been kept.');
+      } catch (error) {
+        showMessage(error.message || 'Failed to stop server', 'error');
+      }
+    });
+  }
+
   shutdownBtn.addEventListener('click', async () => {
-    if (!confirm('Shut down the server and delete all transferred files?')) return;
+    if (!confirm('Shut down the server and permanently delete ALL transferred files?')) return;
 
     try {
-      await fetchAdminJson(
-        '/api/shutdown',
-        { method: 'POST' }
-      );
-      alert('Server is shutting down.');
+      await fetchJson('/api/shutdown', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ deleteData: true })
+      });
+      if (stopKeepFilesBtn) stopKeepFilesBtn.disabled = true;
+      shutdownBtn.disabled = true;
+      showMessage('Server is shutting down and deleting all files.');
     } catch (error) {
       showMessage(error.message || 'Failed to shut down server', 'error');
     }
@@ -1206,23 +2513,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
     for (const entry of folderEntries) {
       const nestedEntries = await readEntryRecursive(entry);
+      if (!nestedEntries.length) {
+        showMessage(`Folder "${entry.name}" is empty or contains no readable files.`, 'error');
+        continue;
+      }
       await uploadFolder(nestedEntries, entry.name);
     }
   }, false);
-
-  const socket = io();
-  socket.on('file-updated', files => {
-    filesList = Array.isArray(files) ? files : [];
-    queueRender();
-  });
-  socket.on('file-added', file => {
-    upsertFile(file);
-    queueRender();
-  });
-  socket.on('file-deleted', id => {
-    filesList = filesList.filter(item => item.id !== id);
-    queueRender();
-  });
 
   window.addEventListener('beforeunload', () => {
     if (hashWorkerPool) {
@@ -1232,4 +2529,35 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   fetchStatus();
+
+  if (typeof io === 'function') {
+    try {
+      const socket = io();
+      socket.on('storage-configured', payload => {
+        storageConfigured = Boolean(payload?.storageConfigured ?? true);
+        if (Array.isArray(payload?.files)) {
+          filesList = payload.files;
+          syncKnownUploadedFileSizes();
+        }
+        updateUI();
+        queueRender();
+      });
+      socket.on('file-updated', files => {
+        filesList = Array.isArray(files) ? files : [];
+        syncKnownUploadedFileSizes();
+        queueRender();
+      });
+      socket.on('file-added', file => {
+        upsertFile(file);
+        queueRender();
+      });
+      socket.on('file-deleted', id => {
+        filesList = filesList.filter(item => item.id !== id);
+        syncKnownUploadedFileSizes();
+        queueRender();
+      });
+    } catch (err) {
+      console.error(err);
+    }
+  }
 });

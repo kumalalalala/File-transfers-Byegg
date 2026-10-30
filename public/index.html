@@ -31,6 +31,12 @@
       --success: #5dc98b;
       --warning: #ffcc66;
       --error: #ff6b6b;
+      --bg-primary: var(--surface-3);
+      --bg-secondary: var(--surface-2);
+      --bg-tertiary: var(--surface);
+      --text-primary: var(--text);
+      --text-secondary: var(--text-muted);
+      --accent: var(--primary);
       --shadow: 0 20px 40px rgba(0, 0, 0, 0.28);
       --radius: 18px;
     }
@@ -175,6 +181,78 @@
       border-color: rgba(41, 182, 246, 0.55);
     }
 
+    .recent-storage-paths {
+      margin-top: 0.75rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+    }
+
+    .recent-paths-header {
+      font-size: 0.78rem;
+      color: var(--text-secondary);
+      font-weight: 500;
+    }
+
+    .recent-paths-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
+
+    .recent-path-chip {
+      display: inline-flex;
+      align-items: center;
+      max-width: 100%;
+      background: var(--bg-primary);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 0.25rem 0.35rem 0.25rem 0.65rem;
+      gap: 0.35rem;
+      transition: border-color 0.15s ease, background-color 0.15s ease;
+    }
+
+    .recent-path-chip.active,
+    .recent-path-chip:hover {
+      border-color: var(--accent);
+      background: rgba(59, 130, 246, 0.1);
+    }
+
+    .recent-path-select {
+      background: transparent;
+      border: none;
+      color: var(--text-primary);
+      font-family: monospace;
+      font-size: 0.82rem;
+      cursor: pointer;
+      text-align: left;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 460px;
+      padding: 0.1rem 0;
+    }
+
+    .recent-path-remove {
+      background: transparent;
+      border: none;
+      color: var(--text-secondary);
+      cursor: pointer;
+      font-size: 1rem;
+      line-height: 1;
+      padding: 0.15rem 0.35rem;
+      border-radius: 4px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: color 0.15s ease, background-color 0.15s ease;
+    }
+
+    .recent-path-remove:hover {
+      color: var(--error);
+      background: rgba(239, 68, 68, 0.15);
+    }
+
     .btn,
     .upload-pick-btn,
     .action-btn {
@@ -199,11 +277,45 @@
       color: #fff;
     }
 
-    .btn-shutdown {
-      width: 100%;
-      max-width: 420px;
+    #adminShutdownGroup {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 12px;
       margin: 0 auto;
-      display: block;
+      width: 100%;
+      max-width: 760px;
+    }
+
+    .btn-secondary,
+    .btn-danger,
+    .btn-shutdown {
+      min-height: 48px;
+      padding: 0 20px;
+      border: 0;
+      cursor: pointer;
+      border-radius: 12px;
+      font-weight: 700;
+      color: #fff;
+      flex: 1 1 260px;
+      max-width: 360px;
+      margin: 0 auto;
+      transition: transform 0.18s ease, filter 0.18s ease, background 0.18s ease;
+    }
+
+    .btn-secondary:hover,
+    .btn-danger:hover {
+      transform: translateY(-1px);
+      filter: brightness(1.04);
+    }
+
+    .btn-secondary {
+      background: linear-gradient(135deg, #3b4252, #2b3038);
+      border: 1px solid var(--border);
+    }
+
+    .btn-danger,
+    .btn-shutdown {
       background: linear-gradient(135deg, #ff6b6b, #d7263d);
     }
 
@@ -387,6 +499,23 @@
       background: linear-gradient(135deg, rgba(255, 204, 102, 0.78), rgba(226, 157, 37, 0.88));
     }
 
+    .browse-btn {
+      min-height: 38px;
+      padding: 0 14px;
+      border-radius: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      color: #fff;
+      border: 1px solid var(--border);
+      background: linear-gradient(135deg, rgba(126, 87, 194, 0.82), rgba(94, 53, 177, 0.92));
+      transition: transform 0.18s ease, filter 0.18s ease, background 0.18s ease;
+    }
+
+    .browse-btn:hover {
+      transform: translateY(-1px);
+      filter: brightness(1.04);
+    }
+
     .delete-btn,
     .cancel-btn {
       background: linear-gradient(135deg, rgba(255, 107, 107, 0.76), rgba(215, 38, 61, 0.88));
@@ -425,15 +554,282 @@
       cursor: pointer;
     }
 
-    #preview-content {
-      max-width: min(90vw, 1200px);
+    #preview-content,
+    #preview-modal .modal-content {
+      max-width: min(92vw, 1200px);
       max-height: 88vh;
       display: flex;
+      flex-direction: column;
       align-items: center;
       justify-content: center;
+      gap: 10px;
     }
 
+    .preview-media-topbar {
+      width: 100%;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 12px;
+    }
 
+    .text-preview-container {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      width: min(92vw, 960px);
+      max-height: 86vh;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+      box-shadow: var(--shadow);
+    }
+
+    .text-preview-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .text-preview-title {
+      font-weight: 700;
+      color: var(--text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 100%;
+      flex: 1 1 auto;
+      min-width: 0;
+    }
+
+    .text-preview-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .btn-sm {
+      min-height: 32px;
+      padding: 0 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-3);
+      color: var(--text);
+      font-size: 0.85rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: transform 0.15s ease, filter 0.15s ease, background 0.15s ease;
+    }
+
+    .btn-sm:hover {
+      filter: brightness(1.08);
+      transform: translateY(-1px);
+    }
+
+    .btn-sm:disabled {
+      cursor: wait;
+      opacity: 0.72;
+      filter: none;
+      transform: none;
+    }
+
+    .folder-download-zip-btn {
+      background: linear-gradient(135deg, rgba(41, 182, 246, 0.78), rgba(2, 136, 209, 0.88));
+      border-color: rgba(41, 182, 246, 0.45);
+      color: #fff;
+      white-space: nowrap;
+    }
+
+    .back-to-folder-btn {
+      background: linear-gradient(135deg, rgba(41, 182, 246, 0.28), rgba(2, 136, 209, 0.44));
+      border-color: rgba(41, 182, 246, 0.45);
+      color: #fff;
+      white-space: nowrap;
+    }
+
+    .folder-browser-container {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      width: min(92vw, 960px);
+      max-height: 86vh;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px;
+      box-shadow: var(--shadow);
+    }
+
+    .folder-browser-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .folder-browser-title {
+      font-weight: 700;
+      font-size: 1.05rem;
+      color: var(--text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1 1 auto;
+      min-width: 0;
+    }
+
+    .folder-browser-badge {
+      font-size: 0.85rem;
+      font-weight: 600;
+      color: var(--text-muted);
+      background: var(--surface-3);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 4px 12px;
+      white-space: nowrap;
+    }
+
+    .folder-browser-search-wrap {
+      display: flex;
+      width: 100%;
+    }
+
+    .folder-search-input {
+      width: 100%;
+      min-height: 40px;
+      padding: 8px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface-3);
+      color: var(--text);
+      font-size: 0.95rem;
+    }
+
+    .folder-search-input:focus {
+      outline: 2px solid rgba(41, 182, 246, 0.32);
+      border-color: rgba(41, 182, 246, 0.58);
+    }
+
+    .folder-tree-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      overflow-y: auto;
+      max-height: 62vh;
+      padding-right: 4px;
+    }
+
+    .folder-tree-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid var(--border);
+    }
+
+    .folder-tree-info {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+      flex: 1 1 auto;
+    }
+
+    .folder-tree-path {
+      font-family: monospace;
+      font-size: 0.9rem;
+      color: var(--text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1 1 auto;
+      min-width: 0;
+    }
+
+    .folder-tree-size {
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: var(--text-muted);
+      background: rgba(255, 255, 255, 0.05);
+      padding: 2px 8px;
+      border-radius: 6px;
+      white-space: nowrap;
+      flex: 0 0 auto;
+    }
+
+    .folder-tree-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex: 0 0 auto;
+    }
+
+    .folder-tree-cap-notice {
+      padding: 10px 12px;
+      text-align: center;
+      font-size: 0.86rem;
+      font-weight: 600;
+      color: var(--warning);
+      background: rgba(255, 204, 102, 0.12);
+      border: 1px solid rgba(255, 204, 102, 0.35);
+      border-radius: 8px;
+      margin-top: 4px;
+    }
+
+    .folder-tree-empty,
+    .folder-browser-loading {
+      padding: 28px 16px;
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 0.95rem;
+    }
+
+    .preview-truncation-banner {
+      padding: 10px 14px;
+      border-radius: 8px;
+      background: rgba(255, 204, 102, 0.16);
+      border: 1px solid rgba(255, 204, 102, 0.45);
+      color: var(--warning);
+      font-size: 0.9rem;
+      font-weight: 600;
+      text-align: left;
+    }
+
+    .preview-binary-warning {
+      padding: 20px 24px;
+      border-radius: 12px;
+      background: rgba(255, 107, 107, 0.16);
+      border: 1px solid rgba(255, 107, 107, 0.45);
+      color: #ffe5e5;
+      font-weight: 600;
+      text-align: center;
+      max-width: min(90vw, 560px);
+    }
+
+    .text-preview-pre {
+      max-width: min(90vw, 960px);
+      max-height: 72vh;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      background: #0f172a;
+      color: #e2e8f0;
+      padding: 1rem;
+      border-radius: 8px;
+      font-family: monospace;
+      text-align: left;
+    }
 
     footer {
       margin-top: 16px;
@@ -458,6 +854,16 @@
 
       .file-time {
         text-align: left;
+      }
+
+      .folder-tree-row {
+        flex-direction: column;
+        align-items: flex-start;
+      }
+
+      .folder-tree-actions {
+        width: 100%;
+        justify-content: flex-end;
       }
 
       #globalMessage {
@@ -489,8 +895,13 @@
         <div class="host-dir-setup">
           <p>Select where uploaded files and folders should be stored on this machine.</p>
           <div class="path-input">
-            <input type="text" id="hostDirectoryInput" placeholder="Example: C:\Users\YourName\Documents\FileTransfer">
+            <input type="text" id="hostDirectoryInput" placeholder="Example: C:\Users\YourName\Documents\FileTransfer"
+              autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
             <button id="setStorageBtn" class="btn" type="button">Set Storage</button>
+          </div>
+          <div id="recentStoragePathsContainer" class="recent-storage-paths" style="display: none;">
+            <div class="recent-paths-header">Recent folders:</div>
+            <div id="recentStoragePathsList" class="recent-paths-list"></div>
           </div>
         </div>
       </div>
@@ -537,9 +948,10 @@
         </div>
       </div>
 
-      <button id="shutdownBtn" class="btn btn-shutdown" style="display: none;" type="button">
-        Close Website and Delete All Data
-      </button>
+      <div id="adminShutdownGroup" style="display: none;">
+        <button id="stopKeepFilesBtn" class="btn-secondary" style="display: none;" type="button">Stop Server (Keep Files)</button>
+        <button id="shutdownBtn" class="btn-danger" style="display: none;" type="button">Close &amp; Delete All Data</button>
+      </div>
     </div>
 
     <footer>Powered by Bun + Fastify</footer>
@@ -547,7 +959,7 @@
 
   <div id="preview-modal" role="dialog" aria-modal="true" aria-label="Preview">
     <span class="close-modal" aria-label="Close preview">&times;</span>
-    <div id="preview-content"></div>
+    <div id="preview-content" class="modal-content"></div>
   </div>
 
 
